@@ -48,27 +48,41 @@ button.secondary {
   border: 1px solid #eee;
 }
 
-button.record {
-  background: #d33;
-  color: #fff;
-}
-
-button.stop {
-  background: #444;
-  color: #fff;
+.recording {
+  font-size: 1.5rem;
+  color: #d33;
+  margin: 0;
 }
 
 .timer {
   margin-top: 1rem;
+  font-size: 2rem;
   font-variant-numeric: tabular-nums;
   color: #d33;
 }
 
-#step-nav {
+#dev-panel {
   position: fixed;
   bottom: 1rem;
   left: 0;
   right: 0;
+  font-size: 0.8rem;
+  color: #555;
+}
+
+#dev-panel p {
+  margin: 0.4rem 0;
+}
+
+kbd {
+  font-family: inherit;
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 0 0.3rem;
+}
+
+#step-nav {
+  margin-top: 0.6rem;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -103,4 +117,22 @@ button.stop {
 .thanks {
   font-size: 2rem;
   font-weight: 300;
+}
+
+/* Stand-ins for the booth lights (see setButtonLights / setBoothLights in app.js). */
+
+main {
+  transition: opacity 20s ease-in-out;
+}
+
+body.booth-dim main {
+  opacity: 0.3;
+}
+
+body.buttons-pulse #choice-panel button {
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% { box-shadow: 0 0 0 0.6rem rgba(238, 238, 238, 0.25); }
 }

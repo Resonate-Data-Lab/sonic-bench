@@ -1,33 +1,51 @@
 // Sonic Donation: narrated walkthrough of hearing, donating and hearing again.
+// Follows "Sonic Booth Narration Rework" (Version 2 of the script), in Narrations2/.
 
-const NARRATION_DIR = 'Narrations/';
+const NARRATION_DIR = 'Narrations2/';
 const LIBRARY_DIR = 'SoundLibrary/';
+const DONATED_DIR = 'Donated-Sounds/';   // past visitors' sounds, after the team has reviewed them
 
 const NARRATIONS = {
-  intro: 'Narration v1.m4a',
-  record: 'Narration v2.m4a',
-  clear: 'Narration 3..m4a',
-  choice: 'Narration v4.m4a',
-  donate: 'Narration 4A2.m4a',
-  delete: 'Narration 4B.m4a',
-  end: 'Narration 6.m4a',
+  arrival: 'Scene 1_ The Arrival.m4a',
+  invitation: 'Scene 2_ The Invitation.mp3',
+  crossroads: 'Scene 3_ The Crossroads (Decision Point).m4a',
+  clarity: 'Scene 4A-I_ ClarityNarrator_.m4a',
+  tapestry: 'Scene 4A-II_ The Tapestry Narrator_.m4a',
+  fade: 'Scene 4B(1)_ The FadeNarrator_.m4a',
+  airClear: 'Scene 4B(2)Narrator_.m4a',
+  outro: 'Scene 5_ The Unified Outro.m4a',
 };
 
-const CLIP_SECONDS = 10;          // library sounds are cut to this length
+const CLIP_SECONDS = 10;          // the distorted fragment and the blend use this much of the library sound
+const CLEAR_MAX_SECONDS = 20;     // the clear replay plays the full sound, fading out here if longer
 const GAP_SECONDS = 0.8;          // pause between steps
-const MAX_RECORD_SECONDS = 60;    // safety cap if Stop is never pressed
+const RECORD_SECONDS = 7;         // recording starts after the beeps and stops on its own
+const LIGHTS_CUE_SECONDS = 8;     // no Donate/Delete choice by then: pulse the button lights
+const CHOICE_TIMEOUT_SECONDS = 60; // no Donate/Delete choice by then counts as Delete
+const THANKS_SECONDS = 3;         // how long "Thank you" shows before returning to idle
 const BLEND_USER_START = 2.5;     // seconds into the library sound before the user's sound fades in
 const BLEND_USER_FADE_IN = 3;     // seconds for the user's sound to fade in
-const DISSOLVE_SECONDS = 12;      // max length of the user's sound on the Delete path
+const BLEND_DONATED_COUNT = 2;    // past donations mixed quietly into the blend (fewer if fewer exist)
+const BLEND_DONATED_PEAK = 0.25;  // their loudest point, so the visitor's sound (peak ~1) stays on top
+const DISSOLVE_CLEAR_SECONDS = 4; // Delete path: the user's sound plays back untouched this long...
+const DISSOLVE_SECONDS = 3;       // ...then fades to silence over this long
+const DISSOLVE_REVERB = 0.35;     // how much reverb it sinks into while fading (0 = none, 1 = all reverb)
 
 let ctx;
 let narrations = {};
 let reverbImpulse;
 
-// Session state shared between steps.
-let library = null;
+// Session state shared between steps. Reset on every pickup and hang-up,
+// so an interrupted session never keeps a recording.
+let library = null;               // { name, buffer }
+let donated = [];                 // past donations for the blend: [{ name, buffer }]
 let recording = null;
-let choice = 'donate';            // used if the choice step is skipped
+let choice = 'delete';            // used if the choice step is skipped or times out
+
+// Handset state. Space simulates the hook switch for now.
+let offHook = false;
+let sessionId = 0;                // bumped on every pickup/hang-up to cancel stale work
+let pendingChoice = null;         // set while waiting for Donate/Delete
 
 // Step runner state. Each step's audio goes through its own output node,
 // so skipping can silence it immediately.
@@ -80,7 +98,7 @@ async function loadRandomLibrarySound() {
     try {
       const buffer = await loadBuffer(LIBRARY_DIR, name);
       console.log('Library sound:', name, `(${buffer.duration.toFixed(1)}s)`);
-      return buffer;
+      return { name, buffer };
     } catch (err) {
       console.warn('Skipping', name, err);
     }
@@ -88,8 +106,43 @@ async function loadRandomLibrarySound() {
   throw new Error('No playable sounds found in SoundLibrary.');
 }
 
-function clipLength(buffer) {
-  return Math.min(buffer.duration, CLIP_SECONDS);
+// Picks up to `count` random reviewed donations. The server lists the folder,
+// so the team only has to drop files into Donated-Sounds/. Never fails the session:
+// with no donations (or a problem loading them) the blend just leaves them out.
+async function loadRandomDonatedSounds(count) {
+  let names = [];
+  try {
+    const res = await fetch('/donated-sounds.json');
+    if (res.ok) names = await res.json();
+  } catch (err) {
+    console.warn('Could not list donated sounds', err);
+  }
+  const picked = [];
+  while (names.length && picked.length < count) {
+    const name = names.splice(Math.floor(Math.random() * names.length), 1)[0];
+    try {
+      picked.push({ name, buffer: await loadBuffer(DONATED_DIR, name) });
+    } catch (err) {
+      console.warn('Skipping donated sound', name, err);
+    }
+  }
+  console.log('Donated sounds for the blend:', picked.map((d) => d.name));
+  return picked;
+}
+
+// Gain that brings a sound's loudest point to `target`, so quiet and loud
+// donations sit at the same level. Boost is capped so near-silence isn't blown up.
+function peakGain(buffer, target, maxBoost = 4) {
+  let peak = 0;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
+  }
+  return peak ? Math.min(target / peak, maxBoost) : 0;
+}
+
+function clipLength(buffer, max = CLIP_SECONDS) {
+  return Math.min(buffer.duration, max);
 }
 
 // Plays a buffer from `start` for `duration` seconds into `destination`.
@@ -213,17 +266,20 @@ async function playDistorted(buffer, signal) {
   await wait(duration + tail, signal);
 }
 
+// The full, unfiltered library sound. Long ones fade out at CLEAR_MAX_SECONDS.
 async function playClear(buffer, signal) {
-  const duration = clipLength(buffer);
+  const duration = clipLength(buffer, CLEAR_MAX_SECONDS);
+  const cut = buffer.duration > CLEAR_MAX_SECONDS;
   const start = ctx.currentTime + 0.05;
-  const env = envelope(start, start + duration, 1, 0.3);
+  const env = envelope(start, start + duration, 1, cut ? 2 : 0.3);
   env.connect(stepOut);
   playSource(buffer, env, start, duration);
   await wait(duration + 0.1, signal);
 }
 
-// Library sound starts alone; the user's sound fades in over it, then both fade out together.
-async function playBlend(library, recording, signal) {
+// Library sound starts with a few past donations quietly underneath; the user's
+// sound fades in over them, louder, then everything fades out together.
+async function playBlend(library, recording, donated, signal) {
   const libDuration = clipLength(library);
   const userStart = Math.min(BLEND_USER_START, libDuration * 0.3);
   const userDuration = Math.min(recording.duration, CLIP_SECONDS + 5);
@@ -244,34 +300,46 @@ async function playBlend(library, recording, signal) {
   userGain.connect(master);
   playSource(recording, userGain, start + userStart, userDuration);
 
+  for (const { buffer } of donated) {
+    const length = Math.min(buffer.duration, total);
+    const gain = envelope(start, start + length, peakGain(buffer, BLEND_DONATED_PEAK), Math.min(1, length / 4));
+    gain.connect(master);
+    playSource(buffer, gain, start, length);
+  }
+
   await wait(total + 0.1, signal);
 }
 
-// User's sound loses its detail, sinks into reverb and fades to silence.
+// The visitor hears their own recording back, clear, then it loses its detail,
+// takes on some reverb and fades to silence. The volume fade is exponential
+// (steady in decibels).
 async function playDissolve(recording, signal) {
-  const duration = Math.min(recording.duration, DISSOLVE_SECONDS);
-  const tail = 3;
+  const total = DISSOLVE_CLEAR_SECONDS + DISSOLVE_SECONDS;
+  const duration = Math.min(recording.duration, total);
   const start = ctx.currentTime + 0.05;
-  const end = start + duration;
+  const fadeStart = start + DISSOLVE_CLEAR_SECONDS;
+  const end = fadeStart + DISSOLVE_SECONDS;
+  const blur = fadeStart + DISSOLVE_SECONDS * 0.6; // by here the reverb is at its fullest
 
   const master = ctx.createGain();
   master.gain.setValueAtTime(0, start);
-  master.gain.linearRampToValueAtTime(1, start + 0.1);
-  master.gain.linearRampToValueAtTime(0.6, start + duration * 0.5);
-  master.gain.linearRampToValueAtTime(0, end + tail);
+  master.gain.linearRampToValueAtTime(1, start + 0.05);
+  master.gain.setValueAtTime(1, fadeStart);
+  master.gain.exponentialRampToValueAtTime(0.001, end);
+  master.gain.linearRampToValueAtTime(0, end + 0.1);
   master.connect(stepOut);
 
-  const lowpass = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 12000 });
-  lowpass.frequency.setValueAtTime(12000, start);
-  lowpass.frequency.exponentialRampToValueAtTime(250, end);
+  const lowpass = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 20000 });
+  lowpass.frequency.setValueAtTime(20000, fadeStart);
+  lowpass.frequency.exponentialRampToValueAtTime(200, end);
 
   const dry = ctx.createGain();
-  dry.gain.setValueAtTime(1, start);
-  dry.gain.linearRampToValueAtTime(0, end);
+  dry.gain.setValueAtTime(1, fadeStart);
+  dry.gain.linearRampToValueAtTime(1 - DISSOLVE_REVERB, blur);
 
   const wet = ctx.createGain();
-  wet.gain.setValueAtTime(0.15, start);
-  wet.gain.linearRampToValueAtTime(0.9, end);
+  wet.gain.setValueAtTime(0, fadeStart);
+  wet.gain.linearRampToValueAtTime(DISSOLVE_REVERB, blur);
 
   const reverb = makeReverb();
   lowpass.connect(dry);
@@ -281,7 +349,39 @@ async function playDissolve(recording, signal) {
   wet.connect(master);
   playSource(recording, lowpass, start, duration);
 
-  await wait(duration + tail, signal);
+  await wait(total + 0.2, signal);
+}
+
+// Short sine beep, like a voicemail tone.
+async function playTone(signal, frequency = 1000, seconds = 0.5) {
+  const start = ctx.currentTime + 0.05;
+  const env = envelope(start, start + seconds, 0.3, 0.02);
+  env.connect(stepOut);
+  const osc = new OscillatorNode(ctx, { frequency });
+  osc.connect(env);
+  osc.start(start);
+  osc.stop(start + seconds);
+  await wait(seconds + 0.05, signal);
+}
+
+// [BEEP 1] ... [BEEP 2], as the script cues before the fragment and before recording.
+async function playTwoBeeps(signal) {
+  await playTone(signal);
+  await wait(0.4, signal);
+  await playTone(signal);
+  await wait(0.3, signal);
+}
+
+// ---------- Lights ----------
+// Stand-ins for the booth's lights, shown on screen for now.
+// On the Pi these become GPIO calls.
+
+function setButtonLights(mode) {          // 'off' | 'pulse'
+  document.body.classList.toggle('buttons-pulse', mode === 'pulse');
+}
+
+function setBoothLights(mode) {           // 'on' | 'dim'
+  document.body.classList.toggle('booth-dim', mode === 'dim');
 }
 
 // ---------- Interactions ----------
@@ -292,133 +392,177 @@ function openMicrophone() {
   });
 }
 
-// Shows Record, then Stop. Resolves with the decoded recording (never played back here),
-// or null if the step is skipped.
-function recordUser(signal) {
-  return new Promise((resolve, reject) => {
-    const recordBtn = $('record-btn');
-    const stopBtn = $('stop-btn');
-    const timer = $('record-timer');
-    const chunks = [];
-    let stream;
-    let recorder;
-    let tick;
-    let cap;
-    let discarded = false;
+// Tone, then records for RECORD_SECONDS. Resolves with the decoded recording
+// (never played back here), or null if the step is aborted.
+async function recordUser(signal) {
+  // Open the mic before the tone, so recording begins the moment the tone ends.
+  const stream = await openMicrophone().catch(() => {
+    throw new Error('Microphone is not available.');
+  });
+  const stopMic = () => stream.getTracks().forEach((t) => t.stop());
+  if (signal.aborted) return stopMic(), null;
 
-    const cleanup = () => {
-      clearInterval(tick);
-      clearTimeout(cap);
-      stream?.getTracks().forEach((t) => t.stop());
-      recordBtn.onclick = null;
-      stopBtn.onclick = null;
+  await playTwoBeeps(signal);
+  if (signal.aborted) return stopMic(), null;
+
+  const chunks = [];
+  const recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
+  recorder.start();
+
+  showPanel('record-panel');
+  setStatus('');
+  const timer = $('record-timer');
+  const began = Date.now();
+  const tick = setInterval(() => {
+    timer.textContent = Math.max(0, Math.ceil(RECORD_SECONDS - (Date.now() - began) / 1000));
+  }, 100);
+  timer.textContent = RECORD_SECONDS;
+
+  await wait(RECORD_SECONDS, signal);
+  clearInterval(tick);
+  recorder.stop();
+  await stopped;
+  stopMic();
+  showPanel(null);
+  if (signal.aborted) return null;
+
+  await playTone(signal, 600, 0.25);
+  try {
+    const blob = new Blob(chunks, { type: recorder.mimeType });
+    return await ctx.decodeAudioData(await blob.arrayBuffer());
+  } catch (err) {
+    throw new Error('Could not read the recording.');
+  }
+}
+
+// Resolves 'donate' or 'delete', or null if aborted or nobody chooses in time.
+function askChoice(signal) {
+  return new Promise((resolve) => {
+    const finish = (value) => {
+      clearTimeout(timeout);
+      clearTimeout(lightsCue);
+      setButtonLights('off');
+      pendingChoice = null;
+      showPanel(null);
+      resolve(value);
     };
-
-    signal.addEventListener('abort', () => {
-      discarded = true;
-      if (recorder?.state === 'recording') recorder.stop();
-      cleanup();
-      resolve(null);
-    }, { once: true });
-
-    recordBtn.hidden = false;
-    stopBtn.hidden = true;
-    timer.hidden = true;
-    showPanel('record-panel');
-    setStatus('Press Record when you are ready.');
-
-    recordBtn.onclick = async () => {
-      recordBtn.onclick = null;
-      try {
-        stream = await openMicrophone();
-      } catch (err) {
-        reject(new Error('Microphone is not available.'));
-        return;
-      }
-      if (discarded) return cleanup();
-
-      recorder = new MediaRecorder(stream);
-      recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-      recorder.onstop = async () => {
-        cleanup();
-        if (discarded) return;
-        showPanel(null);
-        try {
-          const blob = new Blob(chunks, { type: recorder.mimeType });
-          resolve(await ctx.decodeAudioData(await blob.arrayBuffer()));
-        } catch (err) {
-          reject(new Error('Could not read the recording.'));
-        }
-      };
-      recorder.start();
-
-      const began = Date.now();
-      timer.textContent = '0:00';
-      tick = setInterval(() => {
-        const s = Math.floor((Date.now() - began) / 1000);
-        timer.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-      }, 250);
-      cap = setTimeout(() => recorder.state === 'recording' && recorder.stop(), MAX_RECORD_SECONDS * 1000);
-
-      recordBtn.hidden = true;
-      stopBtn.hidden = false;
-      timer.hidden = false;
-      setStatus('Recording… press Stop when you are done.');
-      stopBtn.onclick = () => recorder.state === 'recording' && recorder.stop();
-    };
+    const timeout = setTimeout(() => {
+      console.log(`No choice after ${CHOICE_TIMEOUT_SECONDS}s: deleting.`);
+      finish(null);
+    }, CHOICE_TIMEOUT_SECONDS * 1000);
+    const lightsCue = setTimeout(() => setButtonLights('pulse'), LIGHTS_CUE_SECONDS * 1000);
+    pendingChoice = finish;
+    showPanel('choice-panel');
+    setStatus('');
+    signal.addEventListener('abort', () => finish(null), { once: true });
   });
 }
 
-// Resolves 'donate' or 'delete', or null if the step is skipped.
-function askChoice(signal) {
-  return new Promise((resolve) => {
-    showPanel('choice-panel');
-    setStatus('');
-    const pick = (value) => { showPanel(null); resolve(value); };
-    $('donate-btn').onclick = () => pick('donate');
-    $('delete-btn').onclick = () => pick('delete');
-    signal.addEventListener('abort', () => resolve(null), { once: true });
+// ---------- Saving donations ----------
+
+// 16-bit mono WAV, which every audio tool can open.
+function encodeWav(buffer) {
+  const length = buffer.length;
+  const mono = new Float32Array(length);
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < length; i++) mono[i] += data[i] / buffer.numberOfChannels;
+  }
+  const view = new DataView(new ArrayBuffer(44 + length * 2));
+  const text = (offset, str) => [...str].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+  text(0, 'RIFF');
+  view.setUint32(4, 36 + length * 2, true);
+  text(8, 'WAVE');
+  text(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);                       // PCM
+  view.setUint16(22, 1, true);                       // mono
+  view.setUint32(24, buffer.sampleRate, true);
+  view.setUint32(28, buffer.sampleRate * 2, true);   // byte rate
+  view.setUint16(32, 2, true);                       // block align
+  view.setUint16(34, 16, true);                      // bits per sample
+  text(36, 'data');
+  view.setUint32(40, length * 2, true);
+  for (let i = 0; i < length; i++) {
+    const x = Math.max(-1, Math.min(1, mono[i]));
+    view.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+// Sends the recording to server.py, which files it in Donations/review/.
+async function saveDonation() {
+  const res = await fetch('/donate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'audio/wav', 'X-Library-Sound': encodeURIComponent(library.name) },
+    body: encodeWav(recording),
   });
+  if (!res.ok) throw new Error(`server answered ${res.status}`);
+  console.log('Donation saved:', (await res.json()).saved);
 }
 
 // ---------- Flow ----------
 
 // Each step plays one thing (plus the pause after it). The arrows jump between these.
+// Steps 7-10 depend on the choice: Path A (Donate) or Path B (Delete).
+const narrate = (key) => async (s) => { await playNarration(key, s); await wait(GAP_SECONDS, s); };
+const byChoice = (donate, del) => (choice === 'donate' ? donate : del);
+
 const STEPS = [
-  { label: 'Narration v1', run: async (s) => { await playNarration('intro', s); await wait(GAP_SECONDS, s); } },
-  { label: 'Distorted sound', run: async (s) => { await playDistorted(library, s); await wait(GAP_SECONDS, s); } },
-  { label: 'Narration v2', run: (s) => playNarration('record', s) },
-  { label: 'Record', run: async (s) => {
+  { label: 'Scene 1: The Arrival', run: narrate('arrival') },
+  { label: 'Beeps + distorted fragment', run: async (s) => {
+    await playTwoBeeps(s);
+    await playDistorted(library.buffer, s);
+    await wait(GAP_SECONDS, s);
+  } },
+  { label: 'Scene 2: The Invitation', run: narrate('invitation') },
+  { label: 'Beeps + record', run: async (s) => {
     recording = (await recordUser(s)) ?? recording;
     setStatus('Listen.');
     await wait(GAP_SECONDS, s);
   } },
-  { label: 'Narration 3', run: async (s) => { await playNarration('clear', s); await wait(GAP_SECONDS, s); } },
-  { label: 'Clear sound', run: async (s) => { await playClear(library, s); await wait(GAP_SECONDS, s); } },
-  { label: 'Narration v4', run: (s) => playNarration('choice', s) },
+  { label: 'Scene 3: The Crossroads', run: (s) => playNarration('crossroads', s) },
   { label: 'Donate / Delete', run: async (s) => {
-    choice = (await askChoice(s)) ?? choice;
+    choice = (await askChoice(s)) ?? 'delete';
+    if (s.aborted) return;
     setStatus('Listen.');
+    if (choice === 'donate' && recording) {
+      await saveDonation().catch((err) => {
+        console.error(err);
+        setStatus(`Could not save the donation (${err.message}). Is server.py running?`);
+      });
+    }
   } },
-  { label: () => (choice === 'donate' ? 'Narration 4A2' : 'Narration 4B'), run: async (s) => {
-    await playNarration(choice, s);
-    await wait(GAP_SECONDS, s);
-  } },
-  { label: () => (choice === 'donate' ? 'Blended sound' : 'Dissolving sound'), run: async (s) => {
-    if (!recording) {
-      setStatus('No recording yet. Go back to the Record step.');
-    } else if (choice === 'donate') {
-      await playBlend(library, recording, s);
-    } else {
+  { label: () => byChoice('Scene 4A-I: Clarity', 'Scene 4B(1): The Fade'),
+    run: (s) => narrate(byChoice('clarity', 'fade'))(s) },
+  { label: () => byChoice('Clear sound', 'Dissolving sound'), run: async (s) => {
+    if (choice === 'donate') {
+      await playClear(library.buffer, s);
+    } else if (recording) {
       await playDissolve(recording, s);
+      recording = null; // purge: the recording is gone for good
     }
     await wait(GAP_SECONDS, s);
   } },
-  { label: 'Narration 6', run: (s) => playNarration('end', s) },
-  { label: 'Thank you', run: () => {
+  { label: () => byChoice('Scene 4A-II: The Tapestry', 'Scene 4B(2)'),
+    run: (s) => narrate(byChoice('tapestry', 'airClear'))(s) },
+  { label: () => byChoice('Blended sound', 'Clear sound'), run: async (s) => {
+    if (choice === 'delete') {
+      await playClear(library.buffer, s);
+    } else if (recording) {
+      await playBlend(library.buffer, recording, donated, s);
+    } else {
+      setStatus('No recording yet. Go back to the record step.');
+    }
+    await wait(GAP_SECONDS, s);
+  } },
+  { label: 'Scene 5: The Unified Outro', dim: true, run: (s) => playNarration('outro', s) },
+  { label: 'Thank you', dim: true, run: async (s) => {
     setStatus('');
     showPanel('thanks-panel');
-    return new Promise(() => {}); // stays here until refresh
+    await wait(THANKS_SECONDS, s);
   } },
 ];
 
@@ -434,6 +578,7 @@ function updateStepNav() {
 function abortCurrentStep() {
   if (!stepController) return;
   stepController.abort();
+  stepController = null;
   const out = stepOut;
   out.gain.setTargetAtTime(0, ctx.currentTime, 0.02);
   setTimeout(() => out.disconnect(), 200);
@@ -449,37 +594,131 @@ async function runFrom(index) {
     stepOut.connect(ctx.destination);
     showPanel(null);
     setStatus('Listen.');
+    setBoothLights(STEPS[stepIndex].dim ? 'dim' : 'on');
     updateStepNav();
 
     await STEPS[stepIndex].run(controller.signal);
-    if (controller.signal.aborted) return; // a newer runFrom took over
+    if (controller.signal.aborted) return; // a newer runFrom or a hang-up took over
     stepIndex++;
   }
+  stepController = null;
+  // Session over: forget everything and wait for the next visitor.
+  resetSession();
+  showIdle(offHook ? 'Hang up, then pick up again to start.' : 'Pick up to begin.');
+}
+
+// Throws away the recording and choice.
+function resetSession() {
+  recording = null;
+  choice = 'delete';
+  library = null;
+  donated = [];
+}
+
+function showIdle(message) {
+  setBoothLights('on');
+  setButtonLights('off');
+  $('step-nav').hidden = true;
+  showPanel('start-panel');
+  $('pickup-btn').textContent = offHook ? 'Hang up' : 'Pick up';
+  setStatus(message);
+}
+
+function updateHookState() {
+  $('hook-state').textContent = `Handset: ${offHook ? 'off hook' : 'on hook'}`;
+  $('pickup-btn').textContent = offHook ? 'Hang up' : 'Pick up';
+}
+
+let audioReady = null;
+function prepareAudio() {
+  // The first pickup is a key press or click, which lets the browser start audio.
+  audioReady ??= (async () => {
+    ctx = new AudioContext();
+    reverbImpulse = makeReverbImpulse();
+    await loadNarrations();
+  })();
+  audioReady.catch(() => { audioReady = null; }); // let the next pickup retry
+  return audioReady.then(() => ctx.resume());
+}
+
+async function pickUp() {
+  offHook = true;
+  const id = ++sessionId;
+  updateHookState();
+  showPanel(null);
+  setStatus('Loading…');
+  await prepareAudio();
+  resetSession();
+  const [lib, past] = await Promise.all([
+    loadRandomLibrarySound(),
+    loadRandomDonatedSounds(BLEND_DONATED_COUNT),
+  ]);
+  if (id !== sessionId) return; // hung up while loading
+  library = lib;
+  donated = past;
+  $('step-nav').hidden = false;
+  await runFrom(0);
+}
+
+// Hanging up at any point ends the session and deletes any recording.
+function hangUp() {
+  offHook = false;
+  sessionId++;
+  pendingChoice = null;
+  if (ctx) abortCurrentStep();
+  resetSession();
+  updateHookState();
+  showIdle('Pick up to begin.');
+}
+
+function toggleHook() {
+  if (offHook) hangUp();
+  else pickUp().catch(handleError);
+}
+
+function choose(value) {
+  pendingChoice?.(value);
+}
+
+function skip(delta) {
+  if (!library || !offHook) return;
+  const next = stepIndex + delta;
+  if (next < 0 || next >= STEPS.length) return;
+  pendingChoice = null;
+  runFrom(next).catch(handleError);
 }
 
 function handleError(err) {
   console.error(err);
   showPanel(null);
-  setStatus(`Something went wrong: ${err.message} Refresh the page to try again.`);
+  setStatus(`Something went wrong: ${err.message} Hang up and pick up to try again.`);
 }
 
-async function start() {
-  showPanel(null);
-  setStatus('Loading…');
+// ---------- Controls ----------
+// Keyboard stands in for the hardware: on the Pi, a USB button board that
+// sends these same keys would work without changing this code.
 
-  ctx = new AudioContext();
-  await ctx.resume();
-  reverbImpulse = makeReverbImpulse();
+document.addEventListener('keydown', (e) => {
+  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  switch (e.key) {
+    case ' ': toggleHook(); break;
+    case 'd': case 'D': choose('donate'); break;
+    case 'x': case 'X': choose('delete'); break;
+    case 'ArrowLeft': skip(-1); break;
+    case 'ArrowRight': skip(1); break;
+    default: return;
+  }
+  e.preventDefault();
+});
 
-  [library] = await Promise.all([loadRandomLibrarySound(), loadNarrations()]);
+$('pickup-btn').onclick = (e) => { e.currentTarget.blur(); toggleHook(); };
+$('donate-btn').onclick = () => choose('donate');
+$('delete-btn').onclick = () => choose('delete');
+$('prev-btn').onclick = () => skip(-1);
+$('next-btn').onclick = () => skip(1);
 
-  // Ask for microphone permission up front so the prompt doesn't interrupt the experience.
-  (await openMicrophone()).getTracks().forEach((t) => t.stop());
-
-  $('step-nav').hidden = false;
-  await runFrom(0);
+if (location.protocol === 'file:') {
+  setStatus('Open this through server.py: run "python3 server.py", then go to http://localhost:8000');
+} else {
+  showIdle('Pick up to begin.');
 }
-
-$('start-btn').onclick = () => start().catch(handleError);
-$('prev-btn').onclick = () => runFrom(stepIndex - 1).catch(handleError);
-$('next-btn').onclick = () => runFrom(stepIndex + 1).catch(handleError);
