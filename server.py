@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Local server for Sonic Bench.
 
-Serves the page and saves donated recordings to Donations/review/ for the team
-to vet before anything is added to SoundLibrary. Uses only the standard library,
+Serves the page and saves donated recordings to Donations/to-review/ for the team
+to vet. Recordings the team moves into Donations/approved/ are mixed into future blends. Uses only the standard library,
 so it runs offline on a Mac or a Raspberry Pi.
 
     python3 server.py            # then open http://localhost:8000
@@ -10,23 +10,18 @@ so it runs offline on a Mac or a Raspberry Pi.
 """
 import json
 import os
-import re
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent
-REVIEW_DIR = ROOT / "Donations" / "review"
-DONATED_DIR = ROOT / "Donated-Sounds"  # reviewed donations, mixed into future blends
+DONATIONS_DIR = ROOT / "Donations"
+REVIEW_DIR = DONATIONS_DIR / "to-review"   # new donations land here
+APPROVED_DIR = DONATIONS_DIR / "approved"  # the team moves vetted ones here; mixed into future blends
 AUDIO_EXTENSIONS = {".wav", ".m4a", ".mp3", ".aif", ".aiff", ".ogg", ".flac"}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 PORT = int(os.environ.get("PORT", "8000"))
-
-
-def slug(text):
-    stem = Path(text).stem
-    return re.sub(r"[^A-Za-z0-9]+", "-", stem).strip("-")[:40] or "unknown"
 
 
 def write_atomically(path, data):
@@ -42,7 +37,8 @@ def write_atomically(path, data):
 def save_donation(wav, library_sound):
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
     now = datetime.now()
-    base = f"{now:%Y-%m-%d_%H-%M-%S}_{slug(library_sound)}"
+    # Named only by date and time; which library sound it was paired with goes in the .json.
+    base = f"{now:%Y-%m-%d_%H-%M-%S}"
     path = REVIEW_DIR / f"{base}.wav"
     n = 2
     while path.exists():
@@ -59,10 +55,10 @@ def save_donation(wav, library_sound):
 
 
 def list_donated_sounds():
-    if not DONATED_DIR.is_dir():
+    if not APPROVED_DIR.is_dir():
         return []
     return sorted(
-        p.name for p in DONATED_DIR.iterdir()
+        p.name for p in APPROVED_DIR.iterdir()
         if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS and not p.name.startswith(".")
     )
 
@@ -77,7 +73,12 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self):
-        if self.path.startswith("/Donations/") or self.path == "/Donations":
+        # Only approved donations are served (the blend plays them); nothing
+        # waiting for review ever leaves the server.
+        target = Path(self.translate_path(self.path)).resolve()
+        if target.is_relative_to(DONATIONS_DIR) and not (
+            target.is_relative_to(APPROVED_DIR) and target != APPROVED_DIR
+        ):
             self.send_error(404)
             return
         if self.path == "/donated-sounds.json":

@@ -24,4 +24,4 @@ Hanging up at any point ends the session and deletes the recording. If nobody pi
 
 ## Donations
 
-Donated recordings are saved as WAV files in `Donations/review/`, each with a `.json` file noting when it was donated and which library sound it was paired with. They stay there until the team vets them. To approve one, move its `.wav` into `Donated-Sounds/`: from then on, each visitor who donates hears up to 2 random approved donations quietly mixed into their blend. No script needs to be run. `Donations/` is not committed to git.
+Donated recordings are saved as WAV files in `Donations/to-review/`, each with a `.json` file noting when it was donated and which library sound it was paired with. They stay there until the team vets them. To approve one, move its `.wav` (and `.json`, if you like) into `Donations/approved/`: from then on, each visitor who donates hears up to 2 random approved donations quietly mixed into their blend. No script needs to be run. Nothing in `Donations/` is committed to git, and the server never serves anything from `to-review/`.

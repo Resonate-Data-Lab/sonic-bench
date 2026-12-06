@@ -3,7 +3,7 @@
 
 const NARRATION_DIR = 'Narrations2/';
 const LIBRARY_DIR = 'SoundLibrary/';
-const DONATED_DIR = 'Donated-Sounds/';   // past visitors' sounds, after the team has reviewed them
+const DONATED_DIR = 'Donations/approved/'; // past visitors' sounds, after the team has reviewed them
 
 const NARRATIONS = {
   arrival: 'Scene 1_ The Arrival.m4a',
@@ -107,7 +107,7 @@ async function loadRandomLibrarySound() {
 }
 
 // Picks up to `count` random reviewed donations. The server lists the folder,
-// so the team only has to drop files into Donated-Sounds/. Never fails the session:
+// so the team only has to move files into Donations/approved/. Never fails the session:
 // with no donations (or a problem loading them) the blend just leaves them out.
 async function loadRandomDonatedSounds(count) {
   let names = [];
@@ -492,7 +492,7 @@ function encodeWav(buffer) {
   return new Blob([view], { type: 'audio/wav' });
 }
 
-// Sends the recording to server.py, which files it in Donations/review/.
+// Sends the recording to server.py, which files it in Donations/to-review/.
 async function saveDonation() {
   const res = await fetch('/donate', {
     method: 'POST',
