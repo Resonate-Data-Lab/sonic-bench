@@ -27,6 +27,13 @@ const BLEND_USER_START = 2.5;     // seconds into the library sound before the u
 const BLEND_USER_FADE_IN = 3;     // seconds for the user's sound to fade in
 const BLEND_DONATED_COUNT = 2;    // past donations mixed quietly into the blend (fewer if fewer exist)
 const BLEND_DONATED_PEAK = 0.25;  // their loudest point, so the visitor's sound (peak ~1) stays on top
+// Physical buttons wired to the USB joystick encoder. Each number is the encoder's
+// button number; press a button and the bottom of the screen shows its number.
+const GAMEPAD_BUTTONS = {
+  start: 0,    // start / stop a session (like Space)
+  donate: 1,
+  delete: 2,
+};
 const DISSOLVE_CLEAR_SECONDS = 4; // Delete path: the user's sound plays back untouched this long...
 const DISSOLVE_SECONDS = 3;       // ...then fades to silence over this long
 const DISSOLVE_REVERB = 0.35;     // how much reverb it sinks into while fading (0 = none, 1 = all reverb)
@@ -35,7 +42,7 @@ let ctx;
 let narrations = {};
 let reverbImpulse;
 
-// Session state shared between steps. Reset on every pickup and hang-up,
+// Session state shared between steps. Reset on every start and stop,
 // so an interrupted session never keeps a recording.
 let library = null;               // { name, buffer }
 let donated = [];                 // past donations for the blend: [{ name, buffer }]
@@ -44,9 +51,9 @@ let distorted = null;             // promise of the pre-rendered distorted fragm
 let dissolved = null;             // promise of the pre-rendered "final bow" (made from the recording)
 let choice = 'delete';            // used if the choice step is skipped or times out
 
-// Handset state. Space simulates the hook switch for now.
-let offHook = false;
-let sessionId = 0;                // bumped on every pickup/hang-up to cancel stale work
+// Whether a session is running. The Start/Stop button (or Space) toggles it.
+let running = false;
+let sessionId = 0;                // bumped on every start/stop to cancel stale work
 let pendingChoice = null;         // set while waiting for Donate/Delete
 
 // Step runner state. Each step's audio goes through its own output node,
@@ -630,13 +637,15 @@ async function runFrom(index) {
     updateStepNav();
 
     await STEPS[stepIndex].run(controller.signal);
-    if (controller.signal.aborted) return; // a newer runFrom or a hang-up took over
+    if (controller.signal.aborted) return; // a newer runFrom or a stop took over
     stepIndex++;
   }
   stepController = null;
-  // Session over: forget everything and wait for the next visitor.
+  // Session over: forget everything and wait for the next visitor's Start.
+  running = false;
   resetSession();
-  showIdle(offHook ? 'Hang up, then pick up again to start.' : 'Pick up to begin.');
+  updateSessionState();
+  showIdle('Press Start to begin.');
 }
 
 // Throws away the recording and choice.
@@ -654,31 +663,38 @@ function showIdle(message) {
   setButtonLights('off');
   $('step-nav').hidden = true;
   showPanel('start-panel');
-  $('pickup-btn').textContent = offHook ? 'Hang up' : 'Pick up';
   setStatus(message);
 }
 
-function updateHookState() {
-  $('hook-state').textContent = `Handset: ${offHook ? 'off hook' : 'on hook'}`;
-  $('pickup-btn').textContent = offHook ? 'Hang up' : 'Pick up';
+function updateSessionState() {
+  $('session-state').textContent = `Session: ${running ? 'running' : 'idle'}`;
+  $('start-btn').textContent = running ? 'Stop' : 'Start';
 }
 
 let audioReady = null;
 function prepareAudio() {
-  // The first pickup is a key press or click, which lets the browser start audio.
+  // The first Start is a key press or click, which lets the browser start audio.
   audioReady ??= (async () => {
     ctx = new AudioContext();
     reverbImpulse = makeReverbImpulse();
     await loadNarrations();
   })();
-  audioReady.catch(() => { audioReady = null; }); // let the next pickup retry
-  return audioReady.then(() => ctx.resume());
+  audioReady.catch(() => { audioReady = null; }); // let the next Start retry
+  return audioReady.then(async () => {
+    // Browsers only start audio after a click or key press, and a game-controller
+    // button doesn't count. Chromium started with --autoplay-policy=no-user-gesture-required
+    // skips that rule (see README). Don't wait forever if audio is blocked.
+    await Promise.race([ctx.resume(), wait(1)]);
+    if (ctx.state !== 'running') {
+      throw new Error('Audio is blocked by the browser. Click the page once, or start Chromium with --autoplay-policy=no-user-gesture-required.');
+    }
+  });
 }
 
-async function pickUp() {
-  offHook = true;
+async function startSession() {
+  running = true;
   const id = ++sessionId;
-  updateHookState();
+  updateSessionState();
   showPanel(null);
   setStatus('Loading…');
   await prepareAudio();
@@ -687,7 +703,7 @@ async function pickUp() {
     loadRandomLibrarySound(),
     loadRandomDonatedSounds(BLEND_DONATED_COUNT),
   ]);
-  if (id !== sessionId) return; // hung up while loading
+  if (id !== sessionId) return; // stopped while loading
   library = lib;
   donated = past;
   distorted = renderDistorted(lib.buffer);
@@ -696,20 +712,20 @@ async function pickUp() {
   await runFrom(0);
 }
 
-// Hanging up at any point ends the session and deletes any recording.
-function hangUp() {
-  offHook = false;
+// Stopping at any point ends the session and deletes any recording.
+function stopSession() {
+  running = false;
   sessionId++;
   pendingChoice = null;
   if (ctx) abortCurrentStep();
   resetSession();
-  updateHookState();
-  showIdle('Pick up to begin.');
+  updateSessionState();
+  showIdle('Press Start to begin.');
 }
 
-function toggleHook() {
-  if (offHook) hangUp();
-  else pickUp().catch(handleError);
+function toggleSession() {
+  if (running) stopSession();
+  else startSession().catch(handleError);
 }
 
 function choose(value) {
@@ -717,7 +733,7 @@ function choose(value) {
 }
 
 function skip(delta) {
-  if (!library || !offHook) return;
+  if (!library || !running) return;
   const next = stepIndex + delta;
   if (next < 0 || next >= STEPS.length) return;
   pendingChoice = null;
@@ -727,17 +743,17 @@ function skip(delta) {
 function handleError(err) {
   console.error(err);
   showPanel(null);
-  setStatus(`Something went wrong: ${err.message} Hang up and pick up to try again.`);
+  stopSession(); // throw away anything half-done, so the next Start begins fresh
+  setStatus(`Something went wrong: ${err.message} Press Start to try again.`);
 }
 
 // ---------- Controls ----------
-// Keyboard stands in for the hardware: on the Pi, a USB button board that
-// sends these same keys would work without changing this code.
+// Keyboard keys stand in for the physical buttons while testing.
 
 document.addEventListener('keydown', (e) => {
   if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
   switch (e.key) {
-    case ' ': toggleHook(); break;
+    case ' ': toggleSession(); break;
     case 'd': case 'D': choose('donate'); break;
     case 'x': case 'X': choose('delete'); break;
     case 'ArrowLeft': skip(-1); break;
@@ -747,7 +763,44 @@ document.addEventListener('keydown', (e) => {
   e.preventDefault();
 });
 
-$('pickup-btn').onclick = (e) => { e.currentTarget.blur(); toggleHook(); };
+// USB joystick encoder (e.g. EG Starts): read as a game controller. Chromium only
+// reports buttons by polling, so check every 20 ms and act when one goes down.
+const padPressed = {};
+let padSeen = false;
+
+function onPadButton(index) {
+  $('pad-state').textContent = `Controller: ${padName()} · last button pressed: ${index}`;
+  if (index === GAMEPAD_BUTTONS.start) toggleSession();
+  else if (index === GAMEPAD_BUTTONS.donate) choose('donate');
+  else if (index === GAMEPAD_BUTTONS.delete) choose('delete');
+}
+
+function padName() {
+  const pad = [...navigator.getGamepads()].find(Boolean);
+  return pad ? pad.id.replace(/\s*\(.*\)\s*$/, '') : 'none';
+}
+
+function pollGamepads() {
+  for (const pad of navigator.getGamepads()) {
+    if (!pad) continue;
+    if (!padSeen) {
+      padSeen = true;
+      $('pad-state').textContent = `Controller: ${padName()} · press a button to see its number`;
+    }
+    const before = padPressed[pad.index] ?? [];
+    const now = pad.buttons.map((b) => b.pressed);
+    now.forEach((down, i) => { if (down && !before[i]) onPadButton(i); });
+    padPressed[pad.index] = now;
+  }
+}
+
+if (navigator.getGamepads) setInterval(pollGamepads, 20);
+window.addEventListener('gamepaddisconnected', () => {
+  padSeen = false;
+  $('pad-state').textContent = 'Controller: none (press a button after plugging it in)';
+});
+
+$('start-btn').onclick = (e) => { e.currentTarget.blur(); toggleSession(); };
 $('donate-btn').onclick = () => choose('donate');
 $('delete-btn').onclick = () => choose('delete');
 $('prev-btn').onclick = () => skip(-1);
@@ -756,5 +809,5 @@ $('next-btn').onclick = () => skip(1);
 if (location.protocol === 'file:') {
   setStatus('Open this through server.py: run "python3 server.py", then go to http://localhost:8000');
 } else {
-  showIdle('Pick up to begin.');
+  showIdle('Press Start to begin.');
 }
