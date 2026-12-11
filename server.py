@@ -104,6 +104,9 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # Donations/ isn't in git, so a fresh clone (like the Pi's) starts without it.
+    REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    APPROVED_DIR.mkdir(parents=True, exist_ok=True)
     # localhost only: the browser allows the microphone there, and nothing else can reach it.
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"Sonic Bench running at http://localhost:{PORT}  (Ctrl+C to stop)")
