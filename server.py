@@ -13,7 +13,6 @@ import os
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent
 DONATIONS_DIR = ROOT / "Donations"
@@ -34,23 +33,16 @@ def write_atomically(path, data):
     os.replace(tmp, path)
 
 
-def save_donation(wav, library_sound):
+def save_donation(wav):
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    now = datetime.now()
-    # Named only by date and time; which library sound it was paired with goes in the .json.
-    base = f"{now:%Y-%m-%d_%H-%M-%S}"
+    # Named only by the date and time it was donated.
+    base = f"{datetime.now():%Y-%m-%d_%H-%M-%S}"
     path = REVIEW_DIR / f"{base}.wav"
     n = 2
     while path.exists():
         path = REVIEW_DIR / f"{base}_{n}.wav"
         n += 1
     write_atomically(path, wav)
-    meta = {
-        "donated_at": now.isoformat(timespec="seconds"),
-        "paired_with_library_sound": library_sound,
-        "bytes": len(wav),
-    }
-    write_atomically(path.with_suffix(".json"), (json.dumps(meta, indent=2) + "\n").encode())
     return path
 
 
@@ -106,8 +98,7 @@ class Handler(SimpleHTTPRequestHandler):
         if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
             self.send_error(400, "Expected a WAV file")
             return
-        library_sound = unquote(self.headers.get("X-Library-Sound", ""))
-        path = save_donation(wav, library_sound)
+        path = save_donation(wav)
         print(f"Saved donation: {path.relative_to(ROOT)}")
         self.send_json(201, {"saved": path.name})
 

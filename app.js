@@ -517,7 +517,7 @@ function encodeWav(buffer) {
 async function saveDonation() {
   const res = await fetch('/donate', {
     method: 'POST',
-    headers: { 'Content-Type': 'audio/wav', 'X-Library-Sound': encodeURIComponent(library.name) },
+    headers: { 'Content-Type': 'audio/wav' },
     body: encodeWav(recording),
   });
   if (!res.ok) throw new Error(`server answered ${res.status}`);
