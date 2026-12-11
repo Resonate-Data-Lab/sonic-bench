@@ -40,6 +40,8 @@ let reverbImpulse;
 let library = null;               // { name, buffer }
 let donated = [];                 // past donations for the blend: [{ name, buffer }]
 let recording = null;
+let distorted = null;             // promise of the pre-rendered distorted fragment
+let dissolved = null;             // promise of the pre-rendered "final bow" (made from the recording)
 let choice = 'delete';            // used if the choice step is skipped or times out
 
 // Handset state. Space simulates the hook switch for now.
@@ -155,9 +157,9 @@ function playSource(buffer, destination, start, duration) {
 }
 
 // Gain node that fades in at `start` and out at `end` to avoid clicks.
-function envelope(start, end, peak = 1, fade = 0.05) {
+function envelope(start, end, peak = 1, fade = 0.05, c = ctx) {
   fade = Math.min(fade, (end - start) / 2);
-  const gain = ctx.createGain();
+  const gain = c.createGain();
   gain.gain.setValueAtTime(0, start);
   gain.gain.linearRampToValueAtTime(peak, start + fade);
   gain.gain.setValueAtTime(peak, end - fade);
@@ -178,8 +180,8 @@ function makeReverbImpulse(seconds = 3.5, decay = 2.5) {
   return impulse;
 }
 
-function makeReverb() {
-  const convolver = ctx.createConvolver();
+function makeReverb(c = ctx) {
+  const convolver = c.createConvolver();
   convolver.buffer = reverbImpulse;
   return convolver;
 }
@@ -220,50 +222,67 @@ async function playNarration(key, signal) {
   await wait(buffer.duration + 0.05, signal);
 }
 
+// Renders `seconds` of audio ahead of time instead of live. The heavy effects
+// (reverb, distortion) are too much for a Raspberry Pi 3 to run in real time,
+// which comes out as silence; rendered ahead of time, they never drop out.
+async function renderOffline(seconds, build) {
+  const began = performance.now();
+  const c = new OfflineAudioContext(2, Math.ceil(seconds * ctx.sampleRate), ctx.sampleRate);
+  build(c, c.destination);
+  const rendered = await c.startRendering();
+  console.log(`Rendered ${seconds.toFixed(1)}s of audio in ${((performance.now() - began) / 1000).toFixed(1)}s`);
+  return rendered;
+}
+
+// Plays a pre-rendered sound in full.
+async function playRendered(buffer, signal) {
+  playSource(buffer, stepOut, ctx.currentTime + 0.05, buffer.duration);
+  await wait(buffer.duration + 0.05, signal);
+}
+
 // Library sound made crackly and far away: band-limited, overdriven,
 // drowned in reverb, with crackle laid on top.
-async function playDistorted(buffer, signal) {
+function renderDistorted(buffer) {
   const duration = clipLength(buffer);
   const tail = 2.5;
-  const start = ctx.currentTime + 0.05;
-  const end = start + duration;
+  return renderOffline(duration + tail, (c, out) => {
+    const start = 0;
+    const end = start + duration;
 
-  const master = ctx.createGain();
-  master.gain.value = 0.8;
-  master.connect(stepOut);
+    const master = new GainNode(c, { gain: 0.8 });
+    master.connect(out);
 
-  const highpass = new BiquadFilterNode(ctx, { type: 'highpass', frequency: 350 });
-  const lowpass = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 1600, Q: 0.7 });
-  const drive = new GainNode(ctx, { gain: 3 });
-  const shaper = new WaveShaperNode(ctx, { curve: softClipCurve(), oversample: '4x' });
-  const dry = new GainNode(ctx, { gain: 0.25 });
-  const wet = new GainNode(ctx, { gain: 0.6 });
-  const reverb = makeReverb();
-  const env = envelope(start, end, 0.6, 0.5);
+    const highpass = new BiquadFilterNode(c, { type: 'highpass', frequency: 350 });
+    const lowpass = new BiquadFilterNode(c, { type: 'lowpass', frequency: 1600, Q: 0.7 });
+    const drive = new GainNode(c, { gain: 3 });
+    const shaper = new WaveShaperNode(c, { curve: softClipCurve(), oversample: '4x' });
+    const dry = new GainNode(c, { gain: 0.25 });
+    const wet = new GainNode(c, { gain: 0.6 });
+    const reverb = makeReverb(c);
+    const env = envelope(start, end, 0.6, 0.5, c);
 
-  env.connect(highpass);
-  highpass.connect(lowpass);
-  lowpass.connect(drive);
-  drive.connect(shaper);
-  shaper.connect(dry);
-  shaper.connect(reverb);
-  reverb.connect(wet);
-  dry.connect(master);
-  wet.connect(master);
-  playSource(buffer, env, start, duration);
+    env.connect(highpass);
+    highpass.connect(lowpass);
+    lowpass.connect(drive);
+    drive.connect(shaper);
+    shaper.connect(dry);
+    shaper.connect(reverb);
+    reverb.connect(wet);
+    dry.connect(master);
+    wet.connect(master);
+    const source = new AudioBufferSourceNode(c, { buffer });
+    source.connect(env);
+    source.start(start, 0, duration);
 
-  const crackle = ctx.createBufferSource();
-  crackle.buffer = makeCrackleBuffer();
-  crackle.loop = true;
-  const crackleFilter = new BiquadFilterNode(ctx, { type: 'highpass', frequency: 800 });
-  const crackleGain = envelope(start, end + tail, 0.5, 0.5);
-  crackle.connect(crackleFilter);
-  crackleFilter.connect(crackleGain);
-  crackleGain.connect(master);
-  crackle.start(start);
-  crackle.stop(end + tail);
-
-  await wait(duration + tail, signal);
+    const crackle = new AudioBufferSourceNode(c, { buffer: makeCrackleBuffer(), loop: true });
+    const crackleFilter = new BiquadFilterNode(c, { type: 'highpass', frequency: 800 });
+    const crackleGain = envelope(start, end + tail, 0.5, 0.5, c);
+    crackle.connect(crackleFilter);
+    crackleFilter.connect(crackleGain);
+    crackleGain.connect(master);
+    crackle.start(start);
+    crackle.stop(end + tail);
+  });
 }
 
 // The full, unfiltered library sound. Long ones fade out at CLEAR_MAX_SECONDS.
@@ -313,43 +332,45 @@ async function playBlend(library, recording, donated, signal) {
 // The visitor hears their own recording back, clear, then it loses its detail,
 // takes on some reverb and fades to silence. The volume fade is exponential
 // (steady in decibels).
-async function playDissolve(recording, signal) {
+function renderDissolve(recording) {
   const total = DISSOLVE_CLEAR_SECONDS + DISSOLVE_SECONDS;
   const duration = Math.min(recording.duration, total);
-  const start = ctx.currentTime + 0.05;
-  const fadeStart = start + DISSOLVE_CLEAR_SECONDS;
-  const end = fadeStart + DISSOLVE_SECONDS;
-  const blur = fadeStart + DISSOLVE_SECONDS * 0.6; // by here the reverb is at its fullest
+  return renderOffline(total + 0.2, (c, out) => {
+    const start = 0;
+    const fadeStart = start + DISSOLVE_CLEAR_SECONDS;
+    const end = fadeStart + DISSOLVE_SECONDS;
+    const blur = fadeStart + DISSOLVE_SECONDS * 0.6; // by here the reverb is at its fullest
 
-  const master = ctx.createGain();
-  master.gain.setValueAtTime(0, start);
-  master.gain.linearRampToValueAtTime(1, start + 0.05);
-  master.gain.setValueAtTime(1, fadeStart);
-  master.gain.exponentialRampToValueAtTime(0.001, end);
-  master.gain.linearRampToValueAtTime(0, end + 0.1);
-  master.connect(stepOut);
+    const master = c.createGain();
+    master.gain.setValueAtTime(0, start);
+    master.gain.linearRampToValueAtTime(1, start + 0.05);
+    master.gain.setValueAtTime(1, fadeStart);
+    master.gain.exponentialRampToValueAtTime(0.001, end);
+    master.gain.linearRampToValueAtTime(0, end + 0.1);
+    master.connect(out);
 
-  const lowpass = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 20000 });
-  lowpass.frequency.setValueAtTime(20000, fadeStart);
-  lowpass.frequency.exponentialRampToValueAtTime(200, end);
+    const lowpass = new BiquadFilterNode(c, { type: 'lowpass', frequency: 20000 });
+    lowpass.frequency.setValueAtTime(20000, fadeStart);
+    lowpass.frequency.exponentialRampToValueAtTime(200, end);
 
-  const dry = ctx.createGain();
-  dry.gain.setValueAtTime(1, fadeStart);
-  dry.gain.linearRampToValueAtTime(1 - DISSOLVE_REVERB, blur);
+    const dry = c.createGain();
+    dry.gain.setValueAtTime(1, fadeStart);
+    dry.gain.linearRampToValueAtTime(1 - DISSOLVE_REVERB, blur);
 
-  const wet = ctx.createGain();
-  wet.gain.setValueAtTime(0, fadeStart);
-  wet.gain.linearRampToValueAtTime(DISSOLVE_REVERB, blur);
+    const wet = c.createGain();
+    wet.gain.setValueAtTime(0, fadeStart);
+    wet.gain.linearRampToValueAtTime(DISSOLVE_REVERB, blur);
 
-  const reverb = makeReverb();
-  lowpass.connect(dry);
-  lowpass.connect(reverb);
-  reverb.connect(wet);
-  dry.connect(master);
-  wet.connect(master);
-  playSource(recording, lowpass, start, duration);
-
-  await wait(total + 0.2, signal);
+    const reverb = makeReverb(c);
+    lowpass.connect(dry);
+    lowpass.connect(reverb);
+    reverb.connect(wet);
+    dry.connect(master);
+    wet.connect(master);
+    const source = new AudioBufferSourceNode(c, { buffer: recording });
+    source.connect(lowpass);
+    source.start(start, 0, duration);
+  });
 }
 
 // Short sine beep, like a voicemail tone.
@@ -513,13 +534,20 @@ const byChoice = (donate, del) => (choice === 'donate' ? donate : del);
 const STEPS = [
   { label: 'Scene 1: The Arrival', run: narrate('arrival') },
   { label: 'Beeps + distorted fragment', run: async (s) => {
+    const fragment = await distorted; // rendered during Scene 1; usually ready by now
+    if (s.aborted) return;
     await playTwoBeeps(s);
-    await playDistorted(library.buffer, s);
+    await playRendered(fragment, s);
     await wait(GAP_SECONDS, s);
   } },
   { label: 'Scene 2: The Invitation', run: narrate('invitation') },
   { label: 'Beeps + record', run: async (s) => {
-    recording = (await recordUser(s)) ?? recording;
+    const fresh = await recordUser(s);
+    if (fresh) {
+      recording = fresh;
+      dissolved = renderDissolve(fresh); // ready in case they choose Delete
+      dissolved.catch(() => {});         // a failure surfaces when the step awaits it
+    }
     setStatus('Listen.');
     await wait(GAP_SECONDS, s);
   } },
@@ -528,6 +556,7 @@ const STEPS = [
     choice = (await askChoice(s)) ?? 'delete';
     if (s.aborted) return;
     setStatus('Listen.');
+    if (choice === 'donate') dissolved = null; // not needed
     if (choice === 'donate' && recording) {
       await saveDonation().catch((err) => {
         console.error(err);
@@ -541,8 +570,11 @@ const STEPS = [
     if (choice === 'donate') {
       await playClear(library.buffer, s);
     } else if (recording) {
-      await playDissolve(recording, s);
+      const bow = await (dissolved ?? renderDissolve(recording));
+      if (s.aborted) return;
+      await playRendered(bow, s);
       recording = null; // purge: the recording is gone for good
+      dissolved = null;
     }
     await wait(GAP_SECONDS, s);
   } },
@@ -610,6 +642,8 @@ async function runFrom(index) {
 // Throws away the recording and choice.
 function resetSession() {
   recording = null;
+  distorted = null;
+  dissolved = null;
   choice = 'delete';
   library = null;
   donated = [];
@@ -656,6 +690,8 @@ async function pickUp() {
   if (id !== sessionId) return; // hung up while loading
   library = lib;
   donated = past;
+  distorted = renderDistorted(lib.buffer);
+  distorted.catch(() => {}); // a failure surfaces when the step awaits it
   $('step-nav').hidden = false;
   await runFrom(0);
 }
